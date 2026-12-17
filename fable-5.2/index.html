@@ -1,0 +1,1670 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lighthouse in the Storm</title>
+<link rel="icon" href="data:,">
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #04060b; }
+  canvas { display: block; touch-action: none; }
+  #fps {
+    position: fixed; top: 10px; left: 10px; z-index: 5; pointer-events: none;
+    font: 12px/1 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    color: #cfe0ff; background: rgba(6, 10, 18, .6); padding: 6px 9px; border-radius: 4px;
+  }
+  #hint {
+    position: fixed; left: 50%; bottom: 18px; transform: translateX(-50%); z-index: 5; pointer-events: none;
+    font: 13px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; text-align: center; max-width: 90vw;
+    color: #dbe6ff; background: rgba(6, 10, 18, .6); padding: 8px 16px; border-radius: 18px;
+    transition: opacity 1.5s ease;
+  }
+</style>
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+  }
+}
+</script>
+</head>
+<body>
+<div id="fps">-- FPS</div>
+<div id="hint">Drag to orbit · scroll to zoom · click the water to make ripples · your first click turns the sound on</div>
+
+<script type="module">
+/* =============================================================================
+   LIGHTHOUSE ON AN ISLAND DURING A NIGHT STORM
+   Everything (geometry, colours, shaders, sound) is generated in code.
+
+   Sections
+     1  Utilities & noise            8  Lighthouse
+     2  Shared state & GLSL chunks   9  Storm (Rain + Lightning)
+     3  WaveField (CPU wave twin)   10  Boat
+     4  Environment (sky/fog/light) 11  Audio
+     5  Sky                         12  Renderer & post-processing
+     6  Ocean                       13  UI (GUI, picking, FPS / resolution)
+     7  Island                      14  Main loop
+   ============================================================================= */
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
+import { GUI } from 'three/addons/libs/lil-gui.module.min.js';
+
+/* =============================================================================
+   1. UTILITIES & NOISE
+   ============================================================================= */
+const TAU = Math.PI * 2;
+const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+const lerp = (a, b, t) => a + (b - a) * t;
+const smoothstep = (a, b, x) => { const t = clamp((x - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); };
+
+/** Small seeded PRNG so the island and the rain layout are the same on every load. */
+function mulberry32(seed) {
+  return () => {
+    seed = (seed + 0x6D2B79F5) | 0;
+    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+const rand = mulberry32(1337);
+
+/** 2D simplex noise (own implementation) with FBM and ridged variants. */
+class SimplexNoise {
+  constructor(rng) {
+    const p = new Uint8Array(256);
+    for (let i = 0; i < 256; i++) p[i] = i;
+    for (let i = 255; i > 0; i--) { const j = Math.floor(rng() * (i + 1)); const t = p[i]; p[i] = p[j]; p[j] = t; }
+    this.perm = new Uint8Array(512);
+    for (let i = 0; i < 512; i++) this.perm[i] = p[i & 255];
+  }
+  /** Returns roughly [-1, 1]. */
+  noise2D(x, y) {
+    const F2 = 0.3660254037844386, G2 = 0.21132486540518713;      // skew / unskew factors for 2D
+    const GX = SimplexNoise.GX, GY = SimplexNoise.GY, perm = this.perm;
+    const s = (x + y) * F2;
+    const i = Math.floor(x + s), j = Math.floor(y + s);
+    const t = (i + j) * G2;
+    const x0 = x - (i - t), y0 = y - (j - t);
+    const i1 = x0 > y0 ? 1 : 0, j1 = 1 - i1;                       // which triangle of the cell we are in
+    const x1 = x0 - i1 + G2, y1 = y0 - j1 + G2;
+    const x2 = x0 - 1 + 2 * G2, y2 = y0 - 1 + 2 * G2;
+    const ii = i & 255, jj = j & 255;
+    let n = 0;
+    let a = 0.5 - x0 * x0 - y0 * y0;
+    if (a > 0) { const g = perm[ii + perm[jj]] & 7; a *= a; n += a * a * (GX[g] * x0 + GY[g] * y0); }
+    a = 0.5 - x1 * x1 - y1 * y1;
+    if (a > 0) { const g = perm[ii + i1 + perm[jj + j1]] & 7; a *= a; n += a * a * (GX[g] * x1 + GY[g] * y1); }
+    a = 0.5 - x2 * x2 - y2 * y2;
+    if (a > 0) { const g = perm[ii + 1 + perm[jj + 1]] & 7; a *= a; n += a * a * (GX[g] * x2 + GY[g] * y2); }
+    return 70 * n;
+  }
+  /** Fractal Brownian motion, normalised to [-1, 1]. */
+  fbm(x, y, octaves = 5) {
+    let amp = 1, freq = 1, sum = 0, norm = 0;
+    for (let o = 0; o < octaves; o++) { sum += amp * this.noise2D(x * freq, y * freq); norm += amp; amp *= 0.5; freq *= 2; }
+    return sum / norm;
+  }
+  /** Ridged multifractal in [0, 1]: sharp crests, good for rock. */
+  ridged(x, y, octaves = 4) {
+    let amp = 1, freq = 1, sum = 0, norm = 0;
+    for (let o = 0; o < octaves; o++) {
+      const v = 1 - Math.abs(this.noise2D(x * freq, y * freq));
+      sum += amp * v * v; norm += amp; amp *= 0.5; freq *= 2.1;
+    }
+    return sum / norm;
+  }
+}
+SimplexNoise.GX = [1, -1, 1, -1, 1, -1, 0, 0];
+SimplexNoise.GY = [1, 1, -1, -1, 0, 0, 1, -1];
+
+/* =============================================================================
+   2. SHARED STATE: parameters, wave set, uniforms, GLSL chunks
+   ============================================================================= */
+const params = {
+  storm: 0.65,            // 0 = calm, 1 = full gale
+  lighthouseSpeed: 0.6,   // lantern rotation, rad/s
+  timeOfDay: 0.0,         // 0 = night, 1 = dawn
+  volume: 0.7,
+  strike: () => weather.lightning.strike(camera),
+};
+
+const GRAVITY = 9.81;
+const WIND_ANGLE = 0.62;                                   // direction the wind blows towards (XZ plane)
+const WIND = new THREE.Vector2(Math.cos(WIND_ANGLE), Math.sin(WIND_ANGLE));
+
+// Gerstner wave set: [heading offset from the wind (rad), wavelength, steepness].
+// The SAME table feeds the shader uniforms and the JavaScript WaveField below.
+const WAVES = [
+  [ 0.00, 95.0, 0.20], [ 0.38, 61.0, 0.17], [-0.31, 37.0, 0.15],
+  [ 0.72, 23.0, 0.12], [-0.65, 13.5, 0.10], [ 1.19,  8.3, 0.08],
+].map(([a, L, s]) => {
+  const k = TAU / L;                                       // wavenumber
+  return { dx: Math.cos(WIND_ANGLE + a), dz: Math.sin(WIND_ANGLE + a), k, w: Math.sqrt(GRAVITY * k), s };
+});                                                        // w: deep-water dispersion, omega = sqrt(g k)
+
+const MAX_RIPPLES = 8;
+const RIPPLE = { speed: 9.0, k: TAU / 6.0, life: 9.0 };    // click ripples: front speed, wavenumber, lifetime (s)
+
+const V3 = (x = 0, y = 0, z = 0) => new THREE.Vector3(x, y, z);
+const RGB = (r = 0, g = 0, b = 0) => new THREE.Color().setRGB(r, g, b);   // linear working space
+
+/** Uniforms shared (by reference) between materials, so one write updates every shader. */
+const U = {
+  uTime:       { value: 0 },
+  uWaveScale:  { value: 0.5 },
+  uWaveA:      { value: WAVES.map(w => new THREE.Vector4(w.dx, w.dz, w.k, w.w)) },
+  uWaveS:      { value: WAVES.map(w => w.s) },
+  uRipples:    { value: Array.from({ length: MAX_RIPPLES }, () => new THREE.Vector4(0, 0, -1e3, 0)) },
+  uStorm:      { value: params.storm },
+  uSkyHorizon: { value: RGB() },
+  uSkyZenith:  { value: RGB() },
+  uSunDir:     { value: V3(0.5, 0.1, -0.86).normalize() },
+  uSunGlow:    { value: RGB() },
+  uFlash:      { value: 0 },
+  uFlashDir:   { value: V3(0, 1, 0) },
+  uFlashColor: { value: RGB(0.72, 0.80, 1.0) },
+  uFogColor:   { value: RGB() },
+  uFogDensity: { value: 0.003 },
+  uAmbient:    { value: RGB() },
+  uKeyDir:     { value: V3(0, 1, 0) },
+  uKeyColor:   { value: RGB() },
+  uDeepColor:  { value: RGB() },
+  uShallowColor: { value: RGB() },
+  uSpotPos:    { value: V3() },
+  uSpotDir:    { value: V3(0, -1, 0) },
+  uSpotColor:  { value: RGB() },
+  uSpotCone:   { value: V3(0.8, 0.9, 1) },                 // cos(outer), cos(inner), decay
+  uBeamDir:    { value: V3(0, 0, 1) },
+  uBeamCos:    { value: new THREE.Vector2(0.99, 0.999) },  // visible beam: cos(outer), cos(inner)
+  uBoatLight:  { value: new THREE.Vector4(0, 0, 0, 16) },  // xyz position, w range
+  uBoatLightColor: { value: RGB(1.6, 0.9, 0.4) },
+  uResolution: { value: new THREE.Vector2(1, 1) },         // drawing-buffer size in pixels
+};
+
+/* ---- GLSL: value noise / FBM ------------------------------------------------ */
+const GLSL_NOISE = /* glsl */`
+float hash12(vec2 p) {
+  vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+  p3 += dot(p3, p3.yzx + 33.33);
+  return fract((p3.x + p3.y) * p3.z);
+}
+float vnoise(vec2 p) {
+  vec2 i = floor(p), f = fract(p);
+  vec2 u = f * f * (3.0 - 2.0 * f);
+  return mix(mix(hash12(i), hash12(i + vec2(1.0, 0.0)), u.x),
+             mix(hash12(i + vec2(0.0, 1.0)), hash12(i + vec2(1.0, 1.0)), u.x), u.y);
+}
+// value noise with its analytic gradient: x = value, yz = d(value)/dp
+vec3 noised(vec2 p) {
+  vec2 i = floor(p), f = fract(p);
+  vec2 u = f * f * (3.0 - 2.0 * f), du = 6.0 * f * (1.0 - f);
+  float a = hash12(i), b = hash12(i + vec2(1.0, 0.0)), c = hash12(i + vec2(0.0, 1.0)), d = hash12(i + vec2(1.0, 1.0));
+  float k1 = b - a, k2 = c - a, k4 = a - b - c + d;
+  return vec3(a + k1 * u.x + k2 * u.y + k4 * u.x * u.y, du * vec2(k1 + k4 * u.y, k2 + k4 * u.x));
+}
+float fbm3(vec2 p) {
+  float a = 0.5, s = 0.0;
+  for (int i = 0; i < 3; i++) { s += a * vnoise(p); p = mat2(1.6, 1.2, -1.2, 1.6) * p; a *= 0.5; }
+  return s;                                    // max 0.875
+}
+float fbm5(vec2 p) {
+  float a = 0.5, s = 0.0;
+  for (int i = 0; i < 5; i++) { s += a * vnoise(p); p = mat2(1.6, 1.2, -1.2, 1.6) * p; a *= 0.5; }
+  return s;
+}`;
+
+/* ---- GLSL: the wave function (mirrored 1:1 by WaveField in JavaScript) ------- */
+const GLSL_WAVES = /* glsl */`
+#define NUM_WAVES ${WAVES.length}
+#define NUM_RIPPLES ${MAX_RIPPLES}
+#define RIPPLE_SPEED ${RIPPLE.speed.toFixed(4)}
+#define RIPPLE_K ${RIPPLE.k.toFixed(6)}
+#define RIPPLE_LIFE ${RIPPLE.life.toFixed(4)}
+uniform float uTime;
+uniform float uWaveScale;                 // storm-driven multiplier on every wave's steepness
+uniform vec4 uWaveA[NUM_WAVES];           // xy = unit direction, z = wavenumber k, w = angular frequency
+uniform float uWaveS[NUM_WAVES];          // steepness
+uniform vec4 uRipples[NUM_RIPPLES];       // xy = centre (world xz), z = start time, w = amplitude
+
+// Waves lose energy in the island's shallows, and are faded out far offshore where the grid
+// is too coarse to carry them (that region is always inside the fog).
+float waveAtten(vec2 p) {
+  float r = length(p);
+  return mix(0.4, 1.0, smoothstep(25.0, 110.0, r)) * (1.0 - smoothstep(420.0, 900.0, r));
+}
+
+// One click ripple: a cosine wave packet riding an expanding ring.
+// Returns (height, d height / d distance) at distance d from the ripple centre.
+vec2 rippleEval(vec4 r, float d) {
+  float age = uTime - r.z;
+  if (r.w <= 0.0 || age <= 0.0 || age > RIPPLE_LIFE) return vec2(0.0);
+  float x = d - RIPPLE_SPEED * age;                       // signed distance from the wave front
+  float sigma = 3.0 + 0.8 * age;                          // the packet spreads as it travels
+  float env = exp(-x * x / (2.0 * sigma * sigma));
+  float amp = r.w * exp(-0.35 * age) * min(age * 4.0, 1.0) * (1.0 - smoothstep(RIPPLE_LIFE - 2.0, RIPPLE_LIFE, age));
+  float ph = RIPPLE_K * x;
+  return amp * env * vec2(cos(ph), -RIPPLE_K * sin(ph) - x / (sigma * sigma) * cos(ph));
+}
+
+// Sum of Gerstner (trochoidal) waves. For a wave with direction D, wavenumber k, steepness s:
+//   phase  f = k * dot(D, p) - omega * t        amplitude  a = s / k
+//   offset   = ( D.x * a * cos f,  a * sin f,  D.y * a * cos f )
+// The horizontal term is what sharpens crests and flattens troughs.
+vec3 waveOffset(vec2 p) {
+  float att = waveAtten(p) * uWaveScale;
+  vec3 o = vec3(0.0);
+  for (int i = 0; i < NUM_WAVES; i++) {
+    vec4 w = uWaveA[i];
+    float f = w.z * dot(w.xy, p) - w.w * uTime;
+    float a = uWaveS[i] * att / w.z;
+    float c = cos(f);
+    o += vec3(w.x * a * c, a * sin(f), w.y * a * c);
+  }
+  for (int i = 0; i < NUM_RIPPLES; i++) o.y += rippleEval(uRipples[i], distance(p, uRipples[i].xy)).x;
+  return o;
+}`;
+
+const GLSL_WAVE_NORMAL = /* glsl */`
+// Analytic normal from the partial derivatives of the displaced position P(x, z):
+//   T = dP/dx = (1 - sum Dx*Dx*s*sin f,  sum Dx*s*cos f,   - sum Dx*Dz*s*sin f)
+//   B = dP/dz = (  - sum Dx*Dz*s*sin f,  sum Dz*s*cos f, 1 - sum Dz*Dz*s*sin f)
+// J is the Jacobian of the horizontal mapping: it drops below 1 where the surface
+// is squeezed together at a crest, which is where whitecaps form.
+void waveNormal(vec2 p, out vec3 N, out float J) {
+  float att = waveAtten(p) * uWaveScale;
+  vec3 T = vec3(1.0, 0.0, 0.0);
+  vec3 B = vec3(0.0, 0.0, 1.0);
+  for (int i = 0; i < NUM_WAVES; i++) {
+    vec4 w = uWaveA[i];
+    float f = w.z * dot(w.xy, p) - w.w * uTime;
+    float s = uWaveS[i] * att;
+    float sn = s * sin(f), cs = s * cos(f);
+    T += vec3(-w.x * w.x * sn, w.x * cs, -w.x * w.y * sn);
+    B += vec3(-w.x * w.y * sn, w.y * cs, -w.y * w.y * sn);
+  }
+  for (int i = 0; i < NUM_RIPPLES; i++) {
+    vec2 dl = p - uRipples[i].xy;
+    float d = length(dl);
+    vec2 g = rippleEval(uRipples[i], d).y * dl / max(d, 0.001);
+    T.y += g.x; B.y += g.y;
+  }
+  J = T.x * B.z - T.z * B.x;
+  N = normalize(cross(B, T));
+}`;
+
+/* ---- GLSL: sky gradient (sky dome + ocean reflection), fog, lighthouse spot -- */
+const GLSL_SKY = /* glsl */`
+uniform vec3 uSkyHorizon;
+uniform vec3 uSkyZenith;
+uniform vec3 uSunDir;
+uniform vec3 uSunGlow;
+uniform vec3 uFlashDir;
+uniform vec3 uFlashColor;
+uniform float uFlash;
+vec3 skyGradient(vec3 d) {
+  float h = clamp(d.y, 0.0, 1.0);
+  vec3 c = mix(uSkyHorizon, uSkyZenith, pow(h, 0.55));
+  float sd = max(dot(d, uSunDir), 0.0);
+  c += uSunGlow * (0.55 * pow(sd, 5.0) + 0.9 * pow(sd, 48.0)) * (1.0 - 0.6 * h);   // dawn glow
+  return c;
+}`;
+
+const GLSL_FOG = /* glsl */`
+uniform vec3 uFogColor;
+uniform float uFogDensity;
+// identical to THREE.FogExp2, so custom shaders and built-in materials fade the same way
+vec3 applyFog(vec3 c, float viewDepth) {
+  return mix(c, uFogColor, 1.0 - exp(-uFogDensity * uFogDensity * viewDepth * viewDepth));
+}`;
+
+const GLSL_SPOT = /* glsl */`
+uniform vec3 uSpotPos;
+uniform vec3 uSpotDir;
+uniform vec3 uSpotColor;      // colour * intensity of the real THREE.SpotLight
+uniform vec3 uSpotCone;       // cos(angle), cos(angle * (1 - penumbra)), decay
+uniform vec3 uBeamDir;        // axis of the narrow visible beam
+uniform vec2 uBeamCos;
+// Same cone + distance falloff model as THREE.SpotLight, fed from the light's own values.
+vec3 spotRadiance(vec3 P, out vec3 L) {
+  vec3 d = uSpotPos - P;
+  float dist = length(d);
+  L = d / dist;
+  float cone = smoothstep(uSpotCone.x, uSpotCone.y, dot(-L, uSpotDir));
+  return uSpotColor * cone / max(pow(dist, uSpotCone.z), 0.01);
+}`;
+
+/* =============================================================================
+   3. WAVE FIELD — CPU twin of the GLSL wave function (boat, camera, picking)
+   ============================================================================= */
+class WaveField {
+  constructor() {
+    this.time = 0;
+    this.scale = 0.5;
+    this.ripples = U.uRipples.value;           // the very same Vector4s the shaders read
+    this.next = 0;
+    this._d = { x: 0, y: 0, z: 0 };
+  }
+  waveAtten(x, z) {
+    const r = Math.hypot(x, z);
+    return lerp(0.4, 1.0, smoothstep(25, 110, r)) * (1 - smoothstep(420, 900, r));
+  }
+
+  rippleHeight(x, z) {
+    let h = 0;
+    for (const r of this.ripples) {
+      const age = this.time - r.z;
+      if (r.w <= 0 || age <= 0 || age > RIPPLE.life) continue;
+      const xf = Math.hypot(x - r.x, z - r.y) - RIPPLE.speed * age;
+      const sigma = 3.0 + 0.8 * age;
+      const amp = r.w * Math.exp(-0.35 * age) * Math.min(age * 4, 1) * (1 - smoothstep(RIPPLE.life - 2, RIPPLE.life, age));
+      h += amp * Math.exp(-xf * xf / (2 * sigma * sigma)) * Math.cos(RIPPLE.k * xf);
+    }
+    return h;
+  }
+
+  /** Offset of the water particle whose rest position is (x, z) — same maths as waveOffset() in GLSL. */
+  displace(x, z, out) {
+    const att = this.waveAtten(x, z) * this.scale, t = this.time;
+    let ox = 0, oy = 0, oz = 0;
+    for (let i = 0; i < WAVES.length; i++) {
+      const w = WAVES[i];
+      const f = w.k * (w.dx * x + w.dz * z) - w.w * t;
+      const a = w.s * att / w.k, c = Math.cos(f);
+      ox += w.dx * a * c; oy += a * Math.sin(f); oz += w.dz * a * c;
+    }
+    out.x = ox; out.y = oy + this.rippleHeight(x, z); out.z = oz;
+    return out;
+  }
+
+  /**
+   * Height of the surface above the WORLD point (x, z).
+   * Gerstner waves also push particles sideways, so the particle sitting above (x, z) started
+   * somewhere else. Solve p0 + offset(p0).xz = (x, z) by fixed-point iteration, then read its y.
+   */
+  heightAt(x, z) {
+    const d = this._d;
+    let px = x, pz = z;
+    for (let i = 0; i < 8; i++) { this.displace(px, pz, d); px = x - d.x; pz = z - d.z; }
+    return this.displace(px, pz, d).y;
+  }
+
+  addRipple(x, z, amplitude = 1) {
+    this.ripples[this.next].set(x, z, this.time, amplitude);
+    this.next = (this.next + 1) % MAX_RIPPLES;
+  }
+}
+
+/* =============================================================================
+   4. ENVIRONMENT — time of day + storm → sky, fog and light colours
+   ============================================================================= */
+const PALETTE = {               // [night, dawn], linear RGB
+  zenith:     [[0.006, 0.009, 0.018], [0.10, 0.15, 0.26]],
+  horizon:    [[0.030, 0.040, 0.062], [0.46, 0.31, 0.25]],
+  cloudDark:  [[0.007, 0.009, 0.015], [0.07, 0.07, 0.10]],
+  cloudLight: [[0.050, 0.060, 0.088], [0.62, 0.42, 0.34]],
+  hemiSky:    [[0.22, 0.30, 0.50], [0.75, 0.72, 0.85]],
+  hemiGround: [[0.03, 0.035, 0.05], [0.20, 0.16, 0.14]],
+  key:        [[0.40, 0.52, 0.85], [1.00, 0.60, 0.36]],
+  deep:       [[0.0025, 0.007, 0.012], [0.012, 0.040, 0.055]],
+  shallow:    [[0.008, 0.030, 0.034], [0.04, 0.14, 0.13]],
+  ambient:    [[0.32, 0.40, 0.58], [0.80, 0.74, 0.82]],
+};
+const MOON_DIR = V3(-0.5, 0.75, 0.45).normalize();
+
+class Environment {
+  constructor(scene) {
+    this.fog = scene.fog = new THREE.FogExp2(0x000000, 0.003);
+    this.hemi = new THREE.HemisphereLight(0xffffff, 0x000000, 1);
+    this.key = new THREE.DirectionalLight(0xffffff, 1);            // moon at night, sun at dawn
+    this.flashLight = new THREE.DirectionalLight(0xc4d4ff, 0);     // lightning
+    scene.add(this.hemi, this.key, this.flashLight);
+    this.horizon = RGB();
+    this.beamLevel = 1;
+    this.exposure = 1;
+    this.cloudDark = RGB(); this.cloudLight = RGB();
+    this.night = 1;
+  }
+  static mix(target, pair, t) {
+    const a = pair[0], b = pair[1];
+    return target.setRGB(lerp(a[0], b[0], t), lerp(a[1], b[1], t), lerp(a[2], b[2], t));
+  }
+  update(storm, timeOfDay, lightning) {
+    const t = smoothstep(0, 1, timeOfDay);
+    const dim = lerp(1.1, 0.7, storm);                             // thicker cloud = darker sky
+    const mix = Environment.mix, flash = lightning.flash;
+
+    mix(U.uSkyZenith.value, PALETTE.zenith, t).multiplyScalar(dim);
+    mix(this.horizon, PALETTE.horizon, t).multiplyScalar(dim);
+    U.uSkyHorizon.value.copy(this.horizon);
+    mix(this.cloudDark, PALETTE.cloudDark, t).multiplyScalar(dim);
+    mix(this.cloudLight, PALETTE.cloudLight, t).multiplyScalar(dim);
+    U.uSunGlow.value.setRGB(1.0, 0.42, 0.16).multiplyScalar(t * lerp(1.0, 0.45, storm));
+
+    // Fog takes the horizon colour so distant sea, island and sky dissolve into one tone;
+    // lightning lifts it for a few frames together with the sky.
+    const fc = U.uFlashColor.value, f = flash * 0.04;
+    this.fog.color.setRGB(this.horizon.r + fc.r * f, this.horizon.g + fc.g * f, this.horizon.b + fc.b * f);
+    this.fog.density = 0.0018 + 0.0030 * storm;
+    U.uFogColor.value.copy(this.fog.color);
+    U.uFogDensity.value = this.fog.density;
+
+    mix(this.hemi.color, PALETTE.hemiSky, t);
+    mix(this.hemi.groundColor, PALETTE.hemiGround, t);
+    this.hemi.intensity = lerp(0.85, 1.6, t) * dim + flash * 1.2;
+
+    mix(this.key.color, PALETTE.key, t);
+    this.key.intensity = lerp(0.6, 2.6, t) * lerp(1.0, 0.55, storm);
+    this.key.position.copy(MOON_DIR).lerp(U.uSunDir.value, t).normalize();
+    U.uKeyDir.value.copy(this.key.position);
+    U.uKeyColor.value.copy(this.key.color).multiplyScalar(this.key.intensity);
+    this.key.position.multiplyScalar(200);
+
+    this.flashLight.intensity = flash * 4;
+    this.flashLight.position.copy(lightning.dirFromIsland).multiplyScalar(200);
+    U.uFlash.value = flash;
+    U.uFlashDir.value.copy(lightning.dirFromCamera);
+
+    mix(U.uAmbient.value, PALETTE.ambient, t).multiplyScalar(dim);
+    mix(U.uDeepColor.value, PALETTE.deep, t).multiplyScalar(dim);
+    mix(U.uShallowColor.value, PALETTE.shallow, t).multiplyScalar(dim);
+    U.uStorm.value = storm;
+
+    this.beamLevel = lerp(1.0, 0.5, t);                            // the lamp fades into daylight
+    this.exposure = lerp(1.25, 0.95, t);
+    this.night = 1 - t;
+  }
+}
+
+/* =============================================================================
+   5. SKY — camera-centred dome with FBM clouds
+   ============================================================================= */
+class Sky {
+  constructor(scene, env) {
+    this.env = env;
+    this.material = new THREE.ShaderMaterial({
+      side: THREE.BackSide, depthTest: false, depthWrite: false,
+      uniforms: {
+        ...U,
+        uCloudDark: { value: env.cloudDark }, uCloudLight: { value: env.cloudLight },
+        uCloudOffset: { value: new THREE.Vector2() }, uNight: { value: 1 },
+      },
+      vertexShader: /* glsl */`
+        varying vec3 vDir;
+        void main() {
+          vDir = position;                                   // dome follows the camera: position == view direction
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        }`,
+      fragmentShader: /* glsl */`
+        ${GLSL_NOISE}
+        ${GLSL_SKY}
+        uniform vec3 uCloudDark;
+        uniform vec3 uCloudLight;
+        uniform vec2 uCloudOffset;
+        uniform float uStorm;
+        uniform float uNight;
+        varying vec3 vDir;
+        float hash13(vec3 p3) {
+          p3 = fract(p3 * 0.1031);
+          p3 += dot(p3, p3.zyx + 31.32);
+          return fract((p3.x + p3.y) * p3.z);
+        }
+        void main() {
+          vec3 d = normalize(vDir);
+          float up = max(d.y, 0.0);
+          vec3 col = skyGradient(d);
+
+          // a few stars show through the gaps on calmer nights
+          vec3 sp = d * 160.0;
+          float star = step(0.997, hash13(floor(sp))) * (1.0 - smoothstep(0.0, 0.45, length(fract(sp) - 0.5)));
+          col += vec3(0.8, 0.9, 1.0) * star * uNight * smoothstep(0.05, 0.35, d.y) * 0.6;
+
+          // cloud deck: project the view ray onto a horizontal plane, then domain-warped FBM
+          vec2 uv = d.xz / (up + 0.16) * 1.1 + uCloudOffset;
+          vec2 warp = vec2(fbm3(uv * 0.6 + 11.3), fbm3(uv * 0.6 - 4.7)) - 0.44;
+          float n = fbm5(uv + warp * 0.9);
+          float thr = mix(0.60, 0.30, uStorm);                 // storm lowers the threshold => more cover
+          float cloud = smoothstep(thr - 0.16, thr + 0.16, n);
+          float thick = smoothstep(thr, thr + 0.4, n);         // dense cores are darker
+          float lit = fbm3(uv * 2.1 + warp + 3.7) / 0.875;
+          vec3 cc = mix(uCloudLight, uCloudDark, clamp(thick * 0.75 + (1.0 - lit) * 0.35, 0.0, 1.0));
+          cc += uSunGlow * pow(max(dot(d, uSunDir), 0.0), 3.0) * (1.0 - thick) * 0.5;
+          cloud *= smoothstep(0.0, 0.22, d.y);                      // clouds melt into the horizon haze
+          col = mix(col, cc, cloud);
+
+          // lightning lights the clouds from inside, strongest around the strike;
+          // at the horizon it equals the flash added to the fog colour, so there is no seam
+          float glow = pow(max(dot(d, uFlashDir), 0.0), 5.0) * smoothstep(0.0, 0.10, d.y);
+          col += uFlashColor * uFlash * (0.11 + 1.2 * glow) * (0.35 + cloud * (0.5 + n));
+
+          gl_FragColor = vec4(col, 1.0);
+        }`,
+    });
+    this.mesh = new THREE.Mesh(new THREE.SphereGeometry(50, 32, 16), this.material);
+    this.mesh.renderOrder = -1000;                // drawn first; everything else paints over it
+    this.mesh.frustumCulled = false;
+    scene.add(this.mesh);
+  }
+  update(dt, camera, storm) {
+    this.mesh.position.copy(camera.position);
+    const speed = 0.006 + 0.03 * storm;           // clouds drift downwind
+    const o = this.material.uniforms.uCloudOffset.value;
+    o.x -= WIND.x * speed * dt; o.y -= WIND.y * speed * dt;
+    this.material.uniforms.uNight.value = this.env.night;
+  }
+}
+
+/* =============================================================================
+   6. OCEAN — Gerstner waves, per-pixel normals, foam, fresnel sky reflection
+   ============================================================================= */
+class Ocean {
+  constructor(scene, island) {
+    // Grid stretched with sinh(): ~1.4 m cells around the island, growing towards a 1.5 km edge
+    // that is always hidden by the fog. Keeps the triangle budget where the camera can see it.
+    const N = 320, R = 1500, B = 4.0, sh = Math.sinh(B);
+    const geo = new THREE.PlaneGeometry(2, 2, N, N);
+    geo.rotateX(-Math.PI / 2);
+    const p = geo.attributes.position;
+    for (let i = 0; i < p.count; i++) {
+      p.setX(i, R * Math.sinh(B * p.getX(i)) / sh);
+      p.setZ(i, R * Math.sinh(B * p.getZ(i)) / sh);
+    }
+    geo.deleteAttribute('normal');
+    geo.deleteAttribute('uv');
+
+    this.material = new THREE.ShaderMaterial({
+      uniforms: { ...U, tIsland: { value: island.heightMap }, uIslandUV: { value: island.uvScale } },
+      vertexShader: /* glsl */`
+        ${GLSL_WAVES}
+        varying vec3 vWorld;
+        varying vec2 vOrig;
+        varying float vDepth;
+        void main() {
+          vec3 p = position;                 // the mesh sits at the origin: object space == world space
+          vOrig = p.xz;                      // rest position, used for per-pixel normals
+          p += waveOffset(p.xz);
+          vWorld = p;
+          vec4 mv = viewMatrix * vec4(p, 1.0);
+          vDepth = -mv.z;
+          gl_Position = projectionMatrix * mv;
+        }`,
+      fragmentShader: /* glsl */`
+        ${GLSL_NOISE}
+        ${GLSL_WAVES}
+        ${GLSL_WAVE_NORMAL}
+        ${GLSL_SKY}
+        ${GLSL_FOG}
+        ${GLSL_SPOT}
+        uniform vec3 uDeepColor;
+        uniform vec3 uShallowColor;
+        uniform vec3 uAmbient;
+        uniform vec3 uKeyDir;
+        uniform vec3 uKeyColor;
+        uniform vec4 uBoatLight;
+        uniform vec3 uBoatLightColor;
+        uniform sampler2D tIsland;           // baked island height map (for shore foam / shallows)
+        uniform vec2 uIslandUV;
+        uniform float uStorm;
+        varying vec3 vWorld;
+        varying vec2 vOrig;
+        varying float vDepth;
+
+        const vec3 WATER_ALBEDO = vec3(0.020, 0.060, 0.070);
+        const vec3 FOAM_ALBEDO = vec3(0.85, 0.88, 0.90);
+
+        void main() {
+          // normal recomputed per pixel from the analytic wave derivatives
+          vec3 N; float J;
+          waveNormal(vOrig, N, J);
+
+          vec3 toCam = cameraPosition - vWorld;
+          float dist = length(toCam);
+          vec3 V = toCam / dist;
+
+          // small-scale chop and rain dimples: normal only, faded with distance against shimmer
+          float chopFade = exp(-dist * 0.012) * (0.5 + uStorm);
+          vec2 chop = noised(vOrig * 0.6 + uTime * vec2(0.42, 0.27)).yz * 0.060
+                    + noised(vOrig * 1.9 - uTime * vec2(0.61, -0.48)).yz * 0.042;
+          vec2 dimple = noised(vOrig * 7.0 + floor(uTime * 14.0) * 31.7).yz * 0.10 * uStorm * exp(-dist * 0.035);
+          N = normalize(N - vec3(chop.x * chopFade + dimple.x, 0.0, chop.y * chopFade + dimple.y));
+
+          // Schlick fresnel (F0 = 0.02 for water) blending the water body with the reflected sky
+          float fres = 0.02 + 0.98 * pow(clamp(1.0 - dot(N, V), 0.0, 1.0), 5.0);
+          vec3 R = reflect(-V, N);
+          R.y = abs(R.y);
+          vec3 refl = skyGradient(R) + uFlashColor * uFlash * (0.1 + 0.5 * pow(max(dot(R, uFlashDir), 0.0), 3.0));
+
+          // water column above the sea bed
+          float terrain = texture2D(tIsland, vWorld.xz * uIslandUV.x + uIslandUV.y).r;
+          float depth = vWorld.y - terrain;
+
+          // foam: whitecaps where the Jacobian says the crest is pinching, plus surf on the shore
+          float fn = fbm3(vOrig * 0.20 + uTime * vec2(0.06, 0.035)) / 0.875;
+          float fine = vnoise(vOrig * 2.3 + uTime * vec2(-0.25, 0.13));
+          float crestFoam = (1.0 - smoothstep(0.50, 0.84, J + (fn - 0.5) * 0.30)) * (0.55 + 0.45 * fine);
+          float bands = 0.5 + 0.5 * sin(depth * 2.4 - uTime * 1.7 + fn * 6.0);
+          float shoreFoam = (1.0 - smoothstep(0.0, 3.0, depth)) * (0.35 + 0.65 * bands);
+          shoreFoam = max(shoreFoam, 1.0 - smoothstep(0.0, 0.7, depth)) * (0.6 + 0.4 * fine);
+          float foam = clamp(crestFoam + shoreFoam, 0.0, 1.0);
+
+          // lights: ambient sky, moon / sun, lightning, lighthouse spot, boat lantern
+          vec3 diffuse = uAmbient;
+          vec3 spec = vec3(0.0);
+          diffuse += uKeyColor * max(dot(N, uKeyDir), 0.0);
+          spec += uKeyColor * pow(max(dot(N, normalize(uKeyDir + V)), 0.0), 180.0) * 2.0;
+
+          diffuse += uFlashColor * uFlash * (0.3 + 0.9 * max(dot(N, uFlashDir), 0.0));
+          spec += uFlashColor * uFlash * pow(max(dot(N, normalize(uFlashDir + V)), 0.0), 60.0) * 1.2;
+
+          vec3 L;
+          vec3 spot = spotRadiance(vWorld, L);
+          diffuse += spot * max(dot(N, L), 0.0) * 0.55;
+          spec += spot * pow(max(dot(N, normalize(L + V)), 0.0), 70.0) * 0.6;
+
+          vec3 Lb = uBoatLight.xyz - vWorld;
+          float db = length(Lb);
+          Lb /= db;
+          float fb = clamp(1.0 - db / uBoatLight.w, 0.0, 1.0);
+          fb *= fb;
+          diffuse += uBoatLightColor * fb * max(dot(N, Lb), 0.0);
+          spec += uBoatLightColor * fb * pow(max(dot(N, normalize(Lb + V)), 0.0), 50.0) * 0.5;
+
+          // compose
+          float crest = smoothstep(-1.0, 3.5, vWorld.y);            // light scattering through thin crests
+          vec3 body = uDeepColor * (1.0 + 1.2 * crest) + WATER_ALBEDO * diffuse * 0.3183 * (1.0 + crest);
+          body = mix(body, uShallowColor + WATER_ALBEDO * diffuse * 0.6, (1.0 - smoothstep(0.0, 7.0, depth)) * 0.6);
+          vec3 col = mix(body, refl, fres) + spec;
+          col = mix(col, FOAM_ALBEDO * diffuse * 0.3183, foam);
+
+          gl_FragColor = vec4(applyFog(col, vDepth), 1.0);
+        }`,
+    });
+    this.mesh = new THREE.Mesh(geo, this.material);
+    this.mesh.frustumCulled = false;                // vertices move in the shader
+    scene.add(this.mesh);
+  }
+}
+
+/* =============================================================================
+   7. ISLAND — noise-displaced terrain, colour by height and slope
+   ============================================================================= */
+const ISLAND = { size: 220, seg: 255, plateau: 17.5 };
+
+class Island {
+  constructor(scene, noise) {
+    this.noise = noise;
+    const { size, seg } = ISLAND, W = seg + 1;
+    const geo = new THREE.PlaneGeometry(size, size, seg, seg);
+    geo.rotateX(-Math.PI / 2);
+    const pos = geo.attributes.position;
+    const heights = new Uint16Array(W * W);        // half-float copy of the heights for the ocean shader
+    for (let i = 0; i < pos.count; i++) {
+      const h = this.height(pos.getX(i), pos.getZ(i));
+      pos.setY(i, h);
+      heights[i] = THREE.DataUtils.toHalfFloat(h);
+    }
+    geo.computeVertexNormals();
+
+    // Drop triangles that lie entirely on the sea bed: the opaque water always hides them,
+    // and that is most of the grid (cheaper to draw and to ray-pick).
+    const all = geo.index.array, kept = [];
+    for (let i = 0; i < all.length; i += 3) {
+      if (pos.getY(all[i]) > -7 || pos.getY(all[i + 1]) > -7 || pos.getY(all[i + 2]) > -7) kept.push(all[i], all[i + 1], all[i + 2]);
+    }
+    geo.setIndex(kept);
+
+    // vertex colours: sand on low flat ground, grass on gentle slopes, bare rock where it is steep
+    const nrm = geo.attributes.normal, colors = new Float32Array(pos.count * 3);
+    const rock = new THREE.Color(0x5a554f), rockDark = new THREE.Color(0x29272a);
+    const grass = new THREE.Color(0x40592c), grassDry = new THREE.Color(0x6b6a3b), sand = new THREE.Color(0x9c8a63);
+    const c = new THREE.Color(), cg = new THREE.Color();
+    for (let i = 0; i < pos.count; i++) {
+      const x = pos.getX(i), h = pos.getY(i), z = pos.getZ(i);
+      const slope = 1 - nrm.getY(i);                               // 0 = flat, 1 = vertical
+      const n1 = noise.noise2D(x * 0.12, z * 0.12) * 0.5 + 0.5;
+      const n2 = noise.noise2D(x * 0.6 + 50, z * 0.6) * 0.5 + 0.5;
+      c.copy(rockDark).lerp(rock, 0.25 + 0.75 * n1 * (0.6 + 0.4 * n2));
+      const grassAmt = (1 - smoothstep(0.10, 0.30, slope + (n1 - 0.5) * 0.12)) * smoothstep(2.5, 5.0, h + n2 * 2);
+      c.lerp(cg.copy(grass).lerp(grassDry, n2 * 0.6), grassAmt);
+      const sandAmt = (1 - smoothstep(0.12, 0.35, slope)) * (1 - smoothstep(1.6, 3.4, h + n1));
+      c.lerp(sand, sandAmt);
+      c.multiplyScalar(lerp(0.45, 1.0, smoothstep(-0.5, 2.5, h)));   // wet and dark at the waterline
+      colors[i * 3] = c.r; colors[i * 3 + 1] = c.g; colors[i * 3 + 2] = c.b;
+    }
+    geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+
+    this.mesh = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.85, metalness: 0 }));
+    scene.add(this.mesh);
+
+    this.heightMap = new THREE.DataTexture(heights, W, W, THREE.RedFormat, THREE.HalfFloatType);
+    this.heightMap.magFilter = this.heightMap.minFilter = THREE.LinearFilter;
+    this.heightMap.needsUpdate = true;
+    this.uvScale = new THREE.Vector2(seg / (size * W), 0.5);       // world xz -> texel-centre uv
+  }
+
+  /** Terrain height at world (x, z); negative values are sea bed. */
+  height(x, z) {
+    const n = this.noise, r = Math.hypot(x, z);
+    // coastline: a circle whose radius is warped by low-frequency noise
+    const warp = 1 + 0.26 * n.noise2D(x * 0.011 + 3.1, z * 0.011 - 7.7) + 0.07 * n.noise2D(x * 0.045 + 11, z * 0.045 + 5);
+    const base = 1 - r / (47 * warp);                              // > 0 inland, < 0 out at sea
+    let h = -10 + 28 * smoothstep(-0.3, 0.6, base);
+    // rocky relief: FBM plus ridged noise, only where there is land
+    const relief = smoothstep(-0.25, 0.25, base);
+    h += n.fbm(x * 0.035, z * 0.035, 5) * 5.5 * relief;
+    h += (n.ridged(x * 0.022 + 40, z * 0.022 - 13, 4) - 0.45) * 7.0 * relief;
+    // a ring of sea stacks just off the coast
+    const ring = smoothstep(-0.42, -0.25, base) * (1 - smoothstep(-0.12, -0.02, base));
+    const stack = smoothstep(0.42, 0.78, n.noise2D(x * 0.06 + 90, z * 0.06 + 17)) * ring;
+    h += stack * (17 + 4 * n.fbm(x * 0.2, z * 0.2, 3));
+    // level ledge for the lighthouse
+    return lerp(h, ISLAND.plateau, 1 - smoothstep(4.5, 12, r));
+  }
+}
+
+/* =============================================================================
+   8. LIGHTHOUSE — primitives, rotating volumetric beam + real SpotLight
+   ============================================================================= */
+const LAMP_Y = 23.8;            // lantern height above the lighthouse base
+const BEAM = { tilt: 0.10, length: 230, outer: 0.095, inner: 0.038 };     // visible cone (radians)
+const SPOT = { tilt: 0.50, angle: 0.58, penumbra: 0.85, decay: 1.0, intensity: 300 };
+
+class Lighthouse {
+  constructor(scene, baseY) {
+    const g = this.group = new THREE.Group();
+    g.position.set(0, baseY, 0);
+    scene.add(g);
+
+    const std = (color, o = {}) => new THREE.MeshStandardMaterial({ color, roughness: 0.6, ...o });
+    const mStone = std(0x6a6763, { roughness: 0.95 }), mRed = std(0xb3261e), mWhite = std(0xe9e5db);
+    const mDark = std(0x1d2126, { roughness: 0.5, metalness: 0.6 }), mRoof = std(0x7c1a15, { roughness: 0.45, metalness: 0.3 });
+    const mDoor = std(0x3b2a1d, { roughness: 0.8 });
+    const mWindow = std(0x221a10, { emissive: 0xffb55a, emissiveIntensity: 1.6 });
+    const add = (geo, mat, x, y, z, parent = g) => {
+      const m = new THREE.Mesh(geo, mat); m.position.set(x, y, z); parent.add(m); return m;
+    };
+
+    // stone foundation
+    add(new THREE.CylinderGeometry(4.3, 4.9, 2.4, 32), mStone, 0, 0.2, 0);
+    // tapered tower built from five stacked bands, alternating red and white
+    const BANDS = 5, H = 20, Y0 = 1.4, R_BOT = 3.3, R_TOP = 2.15, bandH = H / BANDS;
+    for (let i = 0; i < BANDS; i++) {
+      const rLow = lerp(R_BOT, R_TOP, i / BANDS), rHigh = lerp(R_BOT, R_TOP, (i + 1) / BANDS);
+      add(new THREE.CylinderGeometry(rHigh, rLow, bandH, 40), i % 2 ? mWhite : mRed, 0, Y0 + bandH * (i + 0.5), 0);
+    }
+    const radiusAt = y => lerp(R_BOT, R_TOP, (y - Y0) / H);
+    // door and lit windows
+    add(new THREE.BoxGeometry(1.2, 2.3, 0.3), mDoor, 0, 2.55, radiusAt(2.55) - 0.02);
+    for (const [y, a] of [[7, 0.6], [12, 2.4], [17, 4.3]]) {
+      const w = add(new THREE.BoxGeometry(0.7, 1.1, 0.25), mWindow, Math.sin(a) * radiusAt(y), y, Math.cos(a) * radiusAt(y));
+      w.rotation.y = a;
+    }
+    // gallery: corbel, deck, railing
+    add(new THREE.CylinderGeometry(3.2, R_TOP, 0.8, 32), mDark, 0, 21.0, 0);
+    add(new THREE.CylinderGeometry(3.3, 3.3, 0.3, 32), mDark, 0, 21.55, 0);
+    for (const y of [22.2, 22.7]) add(new THREE.TorusGeometry(3.15, 0.045, 6, 48), mDark, 0, y, 0).rotation.x = Math.PI / 2;
+    const postGeo = new THREE.CylinderGeometry(0.04, 0.04, 1.0, 6);
+    for (let i = 0; i < 16; i++) {
+      const a = i / 16 * TAU;
+      add(postGeo, mDark, Math.cos(a) * 3.15, 22.2, Math.sin(a) * 3.15);
+    }
+    // lantern room: base, glass, frame, roof, finial and lightning rod
+    add(new THREE.CylinderGeometry(1.95, 1.95, 0.7, 24), mWhite, 0, 22.05, 0);
+    add(new THREE.CylinderGeometry(1.7, 1.7, 2.8, 24, 1, true), new THREE.MeshStandardMaterial({
+      color: 0xfff2c0, emissive: 0xffe29a, emissiveIntensity: 0.7, roughness: 0.1,
+      transparent: true, opacity: 0.28, side: THREE.DoubleSide, depthWrite: false,
+    }), 0, LAMP_Y, 0);
+    const barGeo = new THREE.BoxGeometry(0.1, 2.8, 0.1);
+    for (let i = 0; i < 8; i++) {
+      const a = i / 8 * TAU;
+      add(barGeo, mDark, Math.cos(a) * 1.72, LAMP_Y, Math.sin(a) * 1.72);
+    }
+    add(new THREE.CylinderGeometry(2.25, 2.25, 0.15, 24), mDark, 0, 25.25, 0);
+    add(new THREE.ConeGeometry(2.2, 1.8, 24), mRoof, 0, 26.2, 0);
+    add(new THREE.SphereGeometry(0.22, 12, 8), mDark, 0, 27.2, 0);
+    add(new THREE.CylinderGeometry(0.03, 0.03, 1.6, 5), mDark, 0, 28.0, 0);
+
+    // the lamp itself: HDR colour so the bloom pass picks it up
+    this.lampMat = new THREE.MeshBasicMaterial({ color: 0xffffff, fog: false });
+    add(new THREE.SphereGeometry(0.6, 16, 12), this.lampMat, 0, LAMP_Y, 0);
+    this.glow = new THREE.PointLight(0xffd9a0, 120, 40, 2);       // warm spill onto the gallery and tower top
+    this.glow.position.set(0, LAMP_Y, 0);
+    g.add(this.glow);
+
+    // rotating head: volumetric cones + the real SpotLight share one pivot
+    this.pivot = new THREE.Group();
+    this.pivot.position.y = LAMP_Y;
+    g.add(this.pivot);
+    const tilt = new THREE.Group();
+    tilt.rotation.x = BEAM.tilt;                      // +X rotation tips the +Z axis downwards
+    this.pivot.add(tilt);
+    this.beams = [this._makeBeam(BEAM.outer, 0.55), this._makeBeam(BEAM.inner, 1.5)];
+    this.beams.forEach(b => tilt.add(b));
+
+    this.spot = new THREE.SpotLight(0xffe6b0, SPOT.intensity, 0, SPOT.angle, SPOT.penumbra, SPOT.decay);
+    this.spot.target.position.set(0, -Math.sin(SPOT.tilt) * 10, Math.cos(SPOT.tilt) * 10);
+    this.pivot.add(this.spot, this.spot.target);
+
+    // values the custom shaders need from that light
+    U.uSpotPos.value.set(0, baseY + LAMP_Y, 0);
+    U.uSpotCone.value.set(Math.cos(SPOT.angle), Math.cos(SPOT.angle * (1 - SPOT.penumbra)), SPOT.decay);
+    U.uBeamCos.value.set(Math.cos(BEAM.outer), Math.cos(BEAM.outer * 0.35));
+    this.angle = 2.4;
+    this._v = V3();
+  }
+
+  /** Open truncated cone along +Z with an additive shader: bright through its axis, soft at the rim. */
+  _makeBeam(halfAngle, intensity) {
+    const L = BEAM.length;
+    const geo = new THREE.CylinderGeometry(0.35, L * Math.tan(halfAngle), L, 48, 1, true);
+    geo.translate(0, -L / 2, 0);                      // apex at the origin...
+    geo.rotateX(-Math.PI / 2);                        // ...axis along +Z
+    const mat = new THREE.ShaderMaterial({
+      transparent: true, depthWrite: false, side: THREE.DoubleSide, blending: THREE.AdditiveBlending,
+      uniforms: {
+        uTime: U.uTime, uFogDensity: U.uFogDensity,
+        uColor: { value: RGB(1.0, 0.86, 0.6) }, uIntensity: { value: intensity }, uLength: { value: L },
+      },
+      vertexShader: /* glsl */`
+        uniform float uLength;
+        varying float vT;
+        varying vec3 vNormalV;
+        varying vec3 vPosV;
+        varying vec3 vWorld;
+        void main() {
+          vT = position.z / uLength;                  // 0 at the lamp, 1 at the far end
+          vec4 wp = modelMatrix * vec4(position, 1.0);
+          vWorld = wp.xyz;
+          vec4 mv = viewMatrix * wp;
+          vPosV = mv.xyz;
+          vNormalV = normalMatrix * normal;
+          gl_Position = projectionMatrix * mv;
+        }`,
+      fragmentShader: /* glsl */`
+        ${GLSL_NOISE}
+        uniform vec3 uColor;
+        uniform float uIntensity;
+        uniform float uTime;
+        uniform float uFogDensity;
+        varying float vT;
+        varying vec3 vNormalV;
+        varying vec3 vPosV;
+        varying vec3 vWorld;
+        void main() {
+          // fake volume: a view ray through the middle of the cone crosses more lit air than one at the rim
+          float facing = abs(dot(normalize(vNormalV), normalize(vPosV)));
+          float rim = pow(facing, 2.5);
+          float along = pow(clamp(1.0 - vT, 0.0, 1.0), 1.6) * smoothstep(0.0, 0.015, vT);   // falloff away from the lamp
+          // rain and spray drifting through the light
+          float mist = 0.7 + 0.6 * vnoise(vec2(vWorld.x + vWorld.z, vWorld.y * 1.7) * 0.09 + vec2(uTime * 0.6, uTime * 2.2));
+          float fogT = exp(-uFogDensity * uFogDensity * vPosV.z * vPosV.z * 0.5);
+          gl_FragColor = vec4(uColor * (uIntensity * rim * along * mist * fogT), 1.0);
+        }`,
+    });
+    const mesh = new THREE.Mesh(geo, mat);
+    mesh.raycast = () => {};                          // light is not a click target
+    return mesh;
+  }
+
+  update(dt, speed, level, camera) {
+    this.angle = (this.angle + speed * dt) % TAU;
+    this.pivot.rotation.y = this.angle;               // rotation.y = a maps local +Z to (sin a, 0, cos a)
+    const s = Math.sin(this.angle), c = Math.cos(this.angle);
+    U.uSpotDir.value.set(Math.cos(SPOT.tilt) * s, -Math.sin(SPOT.tilt), Math.cos(SPOT.tilt) * c);
+    U.uBeamDir.value.set(Math.cos(BEAM.tilt) * s, -Math.sin(BEAM.tilt), Math.cos(BEAM.tilt) * c);
+
+    this.spot.intensity = SPOT.intensity * level;
+    this.glow.intensity = 120 * level;
+    U.uSpotColor.value.copy(this.spot.color).multiplyScalar(this.spot.intensity);
+    this.beams[0].material.uniforms.uIntensity.value = 0.55 * level;
+    this.beams[1].material.uniforms.uIntensity.value = 1.5 * level;
+
+    // lens glint: the lamp flares when the beam sweeps straight across the camera
+    const glint = Math.pow(Math.max(this._v.copy(camera.position).sub(U.uSpotPos.value).normalize().dot(U.uBeamDir.value), 0), 400);
+    this.lampMat.color.setRGB(1.0, 0.85, 0.55).multiplyScalar(level * (4 + 40 * glint));
+  }
+}
+
+/* =============================================================================
+   9. STORM — rain (instanced streaks) and lightning (branching bolt + flash)
+   ============================================================================= */
+class Rain {
+  constructor(scene) {
+    this.box = V3(140, 90, 140);                      // volume of rain that follows the camera
+    const material = this.material = new THREE.ShaderMaterial({
+      transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+      uniforms: {
+        ...U,
+        uBox: { value: this.box }, uFall: { value: 0 }, uDrift: { value: new THREE.Vector2() },
+        uRainDir: { value: V3(0, -1, 0) }, uGain: { value: 1 },
+      },
+      vertexShader: /* glsl */`
+        ${GLSL_WAVES}
+        ${GLSL_SPOT}
+        attribute vec2 aSeed;
+        uniform vec3 uBox;
+        uniform float uFall;          // accumulated fall distance
+        uniform vec2 uDrift;          // accumulated sideways wind drift
+        uniform vec3 uRainDir;        // unit velocity: gravity + wind
+        uniform float uGain;          // overall brightness: drizzle is fainter than a downpour
+        uniform vec2 uResolution;
+        uniform vec3 uSkyHorizon;
+        uniform vec3 uFlashColor;
+        uniform float uFlash;
+        uniform float uFogDensity;
+        varying vec2 vUv;
+        varying vec3 vColor;
+        void main() {
+          vec3 base = instanceMatrix[3].xyz;                       // random start position of this drop
+          float sp = 0.75 + 0.25 * floor(aSeed.x * 3.0);           // three speed classes
+          // the box follows the camera; wrapping with mod() recycles drops seamlessly
+          vec3 centre = vec3(cameraPosition.x, max(cameraPosition.y, 0.5 * uBox.y - 8.0), cameraPosition.z);
+          vec3 c = base + vec3(uDrift.x, -uFall, uDrift.y) * sp;
+          c = mod(c - centre + 0.5 * uBox, uBox) - 0.5 * uBox + centre;
+
+          // the drop is gone once it is below the wave surface at its position
+          float sea = waveOffset(c.xz).y;
+          float alive = step(sea, c.y);
+
+          // camera-facing streak stretched along the velocity
+          vec3 toCam = cameraPosition - c;
+          float dist = length(toCam);
+          vec3 side = normalize(cross(uRainDir, toCam));
+          float px = 2.0 * dist / (uResolution.y * projectionMatrix[1][1]);   // world size of one pixel here
+          float w = max(0.035, px * 1.1);                           // never thinner than a pixel...
+          float len = 0.8 + 1.0 * aSeed.y;
+          vec3 wp = c + side * position.x * w + uRainDir * position.y * len;
+          gl_Position = projectionMatrix * viewMatrix * vec4(wp, 1.0);
+          if (alive < 0.5) gl_Position = vec4(2.0, 2.0, 2.0, 1.0);  // clip the whole streak
+
+          float a = uGain * 0.035 / w;                              // ...but dimmer instead, to conserve energy
+          a *= smoothstep(3.0, 14.0, dist);
+          a *= 1.0 - smoothstep(0.35 * uBox.x, 0.5 * uBox.x, length(c.xz - cameraPosition.xz));
+          a *= exp(-uFogDensity * uFogDensity * dist * dist);
+
+          // drops catch the sky light, the lightning and the lighthouse beam
+          vec3 Ls = c - uSpotPos;
+          float ds = length(Ls);
+          Ls /= ds;
+          float cone = smoothstep(uSpotCone.x, uSpotCone.y, dot(Ls, uSpotDir));
+          float beam = smoothstep(uBeamCos.x, uBeamCos.y, dot(Ls, uBeamDir));
+          vec3 light = uSkyHorizon * 0.6 + vec3(0.045, 0.055, 0.08) + uFlashColor * uFlash * 0.5
+                     + uSpotColor * (cone * 0.02 + beam * 0.10) / max(pow(ds, uSpotCone.z), 0.01);
+          vColor = light * a;
+          vUv = uv;
+        }`,
+      fragmentShader: /* glsl */`
+        varying vec2 vUv;
+        varying vec3 vColor;
+        void main() {
+          float across = 1.0 - abs(vUv.x - 0.5) * 2.0;
+          float along = smoothstep(0.0, 0.3, vUv.y) * (1.0 - smoothstep(0.7, 1.0, vUv.y));
+          gl_FragColor = vec4(vColor * across * along, 1.0);
+        }`,
+    });
+
+    const geo = new THREE.PlaneGeometry(1, 1);
+    const seeds = new Float32Array(Rain.MAX * 2);
+    this.mesh = new THREE.InstancedMesh(geo, material, Rain.MAX);
+    const m = new THREE.Matrix4();
+    for (let i = 0; i < Rain.MAX; i++) {
+      this.mesh.setMatrixAt(i, m.makeTranslation(rand() * this.box.x, rand() * this.box.y, rand() * this.box.z));
+      seeds[i * 2] = rand(); seeds[i * 2 + 1] = rand();
+    }
+    geo.setAttribute('aSeed', new THREE.InstancedBufferAttribute(seeds, 2));
+    this.mesh.frustumCulled = false;
+    this.mesh.raycast = () => {};
+    scene.add(this.mesh);
+    this.fall = 0; this.driftX = 0; this.driftZ = 0;
+  }
+  update(dt, storm) {
+    const windSpeed = 5 + 27 * storm, fallSpeed = 50 + 16 * storm;
+    const u = this.material.uniforms, b = this.box;
+    // accumulate distances (not speed * time) so changing the storm never makes drops jump;
+    // wrapped at 4 box lengths, a common period of the three speed classes
+    this.fall = (this.fall + fallSpeed * dt) % (b.y * 4);
+    this.driftX = (this.driftX + WIND.x * windSpeed * dt) % (b.x * 4);
+    this.driftZ = (this.driftZ + WIND.y * windSpeed * dt) % (b.z * 4);
+    u.uFall.value = this.fall;
+    u.uDrift.value.set(this.driftX, this.driftZ);
+    u.uRainDir.value.set(WIND.x * windSpeed, -fallSpeed, WIND.y * windSpeed).normalize();
+    u.uGain.value = 0.5 + 0.5 * storm;
+    this.mesh.count = Math.floor(Rain.MAX * (0.5 + 0.5 * storm));       // 20,000 (calm) .. 40,000 (gale) drops
+  }
+}
+Rain.MAX = 40000;
+
+const SOUND_SPEED = 160;       // scene units / s — slower than real air so the delay is easy to hear
+
+class Lightning {
+  constructor(scene, audio) {
+    this.audio = audio;
+    this.flash = 0;                               // current flash brightness (0 = none)
+    this.dirFromCamera = V3(0, 1, 0);
+    this.dirFromIsland = V3(0, 1, 0);
+    this.timer = 2.5;
+    this.active = false; this.age = 0; this.duration = 0; this.strength = 1; this.pulses = [];
+    this.storm = params.storm;
+
+    // ribbon mesh: 4 vertices per segment, expanded to face the camera in the vertex shader
+    const MAX = Lightning.MAX_SEGMENTS;
+    this.pos = new Float32Array(MAX * 12); this.dir = new Float32Array(MAX * 12); this.swb = new Float32Array(MAX * 12);
+    const index = new Uint16Array(MAX * 6);
+    for (let i = 0; i < MAX; i++) index.set([i * 4, i * 4 + 1, i * 4 + 2, i * 4 + 2, i * 4 + 1, i * 4 + 3], i * 6);
+    const geo = this.geometry = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(this.pos, 3));
+    geo.setAttribute('aDir', new THREE.BufferAttribute(this.dir, 3));
+    geo.setAttribute('aSWB', new THREE.BufferAttribute(this.swb, 3));     // side (-1/+1), width, brightness
+    geo.setIndex(new THREE.BufferAttribute(index, 1));
+    geo.setDrawRange(0, 0);
+    this.material = new THREE.ShaderMaterial({
+      transparent: true, depthWrite: false, side: THREE.DoubleSide, blending: THREE.AdditiveBlending,
+      uniforms: {
+        uResolution: U.uResolution, uFogDensity: U.uFogDensity,
+        uColor: { value: RGB(26, 30, 46) }, uIntensity: { value: 0 },     // HDR: far above the bloom threshold
+      },
+      vertexShader: /* glsl */`
+        attribute vec3 aDir;
+        attribute vec3 aSWB;
+        uniform vec2 uResolution;
+        uniform float uFogDensity;
+        varying float vSide;
+        varying float vBright;
+        void main() {
+          vec3 p = position;
+          vec3 toCam = cameraPosition - p;
+          float dist = length(toCam);
+          vec3 side = normalize(cross(aDir, toCam));
+          float px = 2.0 * dist / (uResolution.y * projectionMatrix[1][1]);
+          float w = max(aSWB.y, px * 1.3);                       // keep thin branches at least ~1 px wide
+          p += side * aSWB.x * w * 0.5;
+          vSide = aSWB.x;
+          vBright = aSWB.z * mix(0.35, 1.0, exp(-uFogDensity * uFogDensity * dist * dist));
+          gl_Position = projectionMatrix * viewMatrix * vec4(p, 1.0);
+        }`,
+      fragmentShader: /* glsl */`
+        uniform vec3 uColor;
+        uniform float uIntensity;
+        varying float vSide;
+        varying float vBright;
+        void main() {
+          float core = 1.0 - abs(vSide);
+          gl_FragColor = vec4(uColor * (uIntensity * vBright * core * core), 1.0);
+        }`,
+    });
+    this.mesh = new THREE.Mesh(geo, this.material);
+    this.mesh.frustumCulled = false;
+    this.mesh.visible = false;
+    this.mesh.raycast = () => {};
+    scene.add(this.mesh);
+  }
+
+  _segment(a, b, width, bright) {
+    if (this.count >= Lightning.MAX_SEGMENTS) return;
+    const o = this.count++ * 12;
+    const dx = b.x - a.x, dy = b.y - a.y, dz = b.z - a.z, inv = 1 / (Math.hypot(dx, dy, dz) || 1);
+    for (let v = 0; v < 4; v++) {
+      const p = v < 2 ? a : b, k = o + v * 3;
+      this.pos[k] = p.x; this.pos[k + 1] = p.y; this.pos[k + 2] = p.z;
+      this.dir[k] = dx * inv; this.dir[k + 1] = dy * inv; this.dir[k + 2] = dz * inv;
+      this.swb[k] = v % 2 ? 1 : -1; this.swb[k + 1] = width; this.swb[k + 2] = bright;
+    }
+  }
+
+  /** Midpoint displacement between a and b, with recursive forks. */
+  _branch(a, b, width, bright, depth) {
+    let pts = [a.clone(), b.clone()];
+    const span = a.distanceTo(b);
+    let jitter = span * 0.16;
+    for (let it = 0, n = depth === 0 ? 6 : 4; it < n; it++) {       // 64 segments (trunk) / 16 (forks)
+      const next = [pts[0]];
+      for (let i = 0; i < pts.length - 1; i++) {
+        const m = pts[i].clone().lerp(pts[i + 1], 0.5);
+        m.x += (Math.random() - 0.5) * jitter;
+        m.y += (Math.random() - 0.5) * jitter * 0.4;
+        m.z += (Math.random() - 0.5) * jitter;
+        next.push(m, pts[i + 1]);
+      }
+      pts = next;
+      jitter *= 0.52;
+    }
+    const last = pts.length - 1;
+    for (let i = 0; i < last; i++) {
+      const t = i / last;
+      const fadeIn = depth === 0 ? smoothstep(0, 0.12, t) : 1;       // the trunk emerges from the cloud
+      this._segment(pts[i], pts[i + 1], width * (1 - 0.5 * t), bright * fadeIn);
+      if (depth < 2 && i > 2 && Math.random() < (depth === 0 ? 0.14 : 0.10)) {
+        const d = pts[i + 1].clone().sub(pts[i - 1]).normalize();
+        d.x += (Math.random() - 0.5) * 1.6; d.z += (Math.random() - 0.5) * 1.6; d.y -= 0.35;
+        const len = span * (0.15 + 0.3 * Math.random()) * (1 - 0.5 * t);
+        this._branch(pts[i], pts[i].clone().addScaledVector(d.normalize(), len), width * 0.5, bright * 0.55, depth + 1);
+      }
+    }
+  }
+
+  strike(camera) {
+    this.timer = lerp(26, 3.2, Math.pow(this.storm, 0.8)) * (0.45 + Math.random() * 1.1);
+    // usually beyond the island as seen from the camera, so most bolts land in view
+    const az = Math.random() < 0.7
+      ? Math.atan2(-camera.position.z, -camera.position.x) + (Math.random() - 0.5) * 1.7
+      : Math.random() * TAU;
+    const D = 170 + Math.random() * 290;
+    const x = Math.cos(az) * D, z = Math.sin(az) * D;
+    const top = V3(x + (Math.random() - 0.5) * 90, 300, z + (Math.random() - 0.5) * 90);
+    const hit = V3(x, -1, z);
+
+    this.count = 0;
+    this._branch(top, hit, 2.4, 1.0, 0);
+    for (const name of ['position', 'aDir', 'aSWB']) this.geometry.attributes[name].needsUpdate = true;
+    this.geometry.setDrawRange(0, this.count * 6);
+
+    // two or three return strokes, each a sharp peak that dies within a few frames
+    this.pulses = [{ t: 0, a: 1 }, { t: 0.07 + Math.random() * 0.06, a: 0.45 + Math.random() * 0.4 }];
+    if (Math.random() < 0.6) this.pulses.push({ t: 0.2 + Math.random() * 0.15, a: 0.25 + Math.random() * 0.35 });
+    this.duration = this.pulses[this.pulses.length - 1].t + 0.45;
+    this.age = 0;
+    this.active = true;
+    this.strength = lerp(1.0, 0.5, (D - 170) / 290);
+
+    this.dirFromCamera.copy(top).lerp(hit, 0.45).sub(camera.position).normalize();
+    this.dirFromIsland.set(x, 200, z).normalize();
+
+    // thunder arrives late: distance / speed of sound
+    const dist = camera.position.distanceTo(V3(x, 60, z));
+    this.audio.thunder(clamp(dist / SOUND_SPEED, 0.25, 5), this.strength);
+  }
+
+  update(dt, storm, camera) {
+    this.storm = storm;
+    if (storm > 0.08) {
+      this.timer -= dt;
+      if (this.timer <= 0) this.strike(camera);
+    }
+    if (!this.active) return;
+    this.age += dt;
+    let f = 0;
+    for (const p of this.pulses) if (this.age >= p.t) f += p.a * Math.exp(-(this.age - p.t) * 14);
+    this.flash = f * this.strength;
+    this.material.uniforms.uIntensity.value = f;
+    this.mesh.visible = f > 0.03;
+    if (this.age > this.duration) { this.active = false; this.flash = 0; this.mesh.visible = false; }
+  }
+}
+Lightning.MAX_SEGMENTS = 700;
+
+class Storm {
+  constructor(scene, audio) {
+    this.rain = new Rain(scene);
+    this.lightning = new Lightning(scene, audio);
+  }
+  update(dt, level, camera) {
+    this.rain.update(dt, level);
+    this.lightning.update(dt, level, camera);
+  }
+}
+
+/* =============================================================================
+   10. BOAT — floats on the exact wave function the ocean shader uses
+   ============================================================================= */
+class Boat {
+  constructor(scene) {
+    const g = this.group = new THREE.Group();
+    const S = this.scale = 1.25;
+    g.scale.setScalar(S);
+    const std = (color, o = {}) => new THREE.MeshStandardMaterial({ color, roughness: 0.65, ...o });
+
+    // hull: extruded deck outline, bottom ring pulled in to form the keel
+    const outline = new THREE.Shape();
+    outline.moveTo(-1.05, -3.2);
+    outline.lineTo(1.05, -3.2);
+    outline.lineTo(1.3, -0.8);
+    outline.quadraticCurveTo(1.3, 2.2, 0, 3.8);
+    outline.quadraticCurveTo(-1.3, 2.2, -1.3, -0.8);
+    outline.closePath();
+    const hullGeo = new THREE.ExtrudeGeometry(outline, { depth: 1.3, bevelEnabled: false, curveSegments: 10 });
+    hullGeo.rotateX(Math.PI / 2);                     // outline -> XZ (bow at +Z), extrusion -> down
+    const hp = hullGeo.attributes.position;
+    for (let i = 0; i < hp.count; i++) {
+      if (hp.getY(i) < -0.6) { hp.setX(i, hp.getX(i) * 0.45); hp.setZ(i, hp.getZ(i) * 0.86); }
+    }
+    hullGeo.translate(0, 0.85, 0);                    // local y = 0 is the waterline
+    hullGeo.computeVertexNormals();
+    g.add(new THREE.Mesh(hullGeo, [std(0x8a6a45, { roughness: 0.9 }), std(0x1f3550)]));   // [deck, sides]
+
+    const add = (geo, mat, x, y, z) => { const m = new THREE.Mesh(geo, mat); m.position.set(x, y, z); g.add(m); return m; };
+    add(new THREE.BoxGeometry(1.5, 1.25, 1.9), std(0xe6e1d6), 0, 1.6, -1.0);                             // cabin
+    add(new THREE.BoxGeometry(1.8, 0.12, 2.2), std(0x9b2a22), 0, 2.29, -1.0);                            // roof
+    const mGlow = std(0x2a2015, { emissive: 0xffb45a, emissiveIntensity: 1.8 });
+    add(new THREE.BoxGeometry(1.53, 0.4, 0.9), mGlow, 0, 1.78, -0.75);                                   // side windows
+    add(new THREE.BoxGeometry(1.0, 0.4, 0.06), mGlow, 0, 1.78, -0.04);                                   // front window
+    add(new THREE.CylinderGeometry(0.05, 0.05, 2.4, 6), std(0x3a3028), 0, 3.5, -1.0);                    // mast
+    this.lantern = add(new THREE.SphereGeometry(0.14, 10, 8), new THREE.MeshBasicMaterial({ color: RGB(5, 2.8, 1.1), fog: false }), 0, 4.75, -1.0);
+    const light = new THREE.PointLight(0xffb060, 40, 20, 2);
+    light.position.copy(this.lantern.position);
+    g.add(light);
+    scene.add(g);
+
+    this.theta = 1.89;                                // position on its slow circuit round the island
+    // Deck points (boat space) that must always stay above the sea: port edge, centreline and
+    // starboard edge at seven stations from stern to bow, following the hull outline above.
+    this.deckPoints = [];
+    const stations = [[1.05, -3.2], [1.175, -2.0]];
+    for (let i = 0; i <= 4; i++) { const t = i / 4; stations.push([1.3 * (1 - t * t), -0.8 + 6 * t - 1.4 * t * t]); }
+    for (const [halfBeam, z] of stations) {
+      for (const x of halfBeam > 0 ? [-halfBeam, 0, halfBeam] : [0]) this.deckPoints.push(V3(x, 0.85, z).multiplyScalar(S));
+    }
+    this._fwd = V3(); this._side = V3(); this._up = V3();
+    this._m = new THREE.Matrix4(); this._q = new THREE.Quaternion(); this._p = V3();
+  }
+
+  update(dt, time, waves) {
+    this.theta += dt * 0.02;
+    const R = 112 + 7 * Math.sin(time * 0.05);
+    const cx = Math.cos(this.theta) * R, cz = Math.sin(this.theta) * R;
+    const fx = -Math.sin(this.theta), fz = Math.cos(this.theta);     // heading = tangent of the circuit
+    const sx = fz, sz = -fx;                                        // port side (local +X) = up x forward
+
+    // sample the sea under bow, stern, port, starboard and centre with the shader's wave function
+    const L = 3.4 * this.scale, W = 1.25 * this.scale;
+    const hBow = waves.heightAt(cx + fx * L, cz + fz * L), hStern = waves.heightAt(cx - fx * L, cz - fz * L);
+    const hPort = waves.heightAt(cx + sx * W, cz + sz * W), hStar = waves.heightAt(cx - sx * W, cz - sz * W);
+    const hMid = waves.heightAt(cx, cz);
+
+    // heave: mean of the four hull points, but never let a crest amidships swamp the deck
+    let y = Math.max((hBow + hStern + hPort + hStar) * 0.25, hMid - 0.15);
+
+    // pitch and roll: build an orthonormal frame from the bow-stern and port-starboard slopes
+    const fwd = this._fwd.set(fx * 2 * L, hBow - hStern, fz * 2 * L).normalize();
+    const side = this._side.set(sx * 2 * W, hPort - hStar, sz * 2 * W).normalize();
+    const up = this._up.crossVectors(fwd, side).normalize();
+    side.crossVectors(up, fwd);
+    this._q.setFromRotationMatrix(this._m.makeBasis(side, up, fwd));
+    this.group.quaternion.slerp(this._q, 1 - Math.exp(-dt * 9));     // a little inertia
+
+    // Final guarantee: with the hull in its new attitude, lift it until every deck point is clear
+    // of the water directly beneath it, so short steep chop or a ripple can never wash through the deck.
+    for (const d of this.deckPoints) {
+      const o = this._p.copy(d).applyQuaternion(this.group.quaternion);   // offset from the boat origin, world axes
+      y = Math.max(y, waves.heightAt(cx + o.x, cz + o.z) + 0.4 - o.y);
+    }
+    this.group.position.set(cx, y, cz);
+
+    this.group.updateMatrixWorld();
+    const p = this.lantern.getWorldPosition(this._p);
+    U.uBoatLight.value.set(p.x, p.y, p.z, 16);
+  }
+}
+
+/* =============================================================================
+   11. AUDIO — rain, wind and thunder synthesised with the Web Audio API
+   ============================================================================= */
+class StormAudio {
+  constructor() { this.ctx = null; }
+  get running() { return !!this.ctx && this.ctx.state === 'running'; }
+
+  /** Must be called from a user gesture (autoplay policy): nothing is created before the first click. */
+  start() {
+    if (!this.ctx) this._build();
+    if (this.ctx && this.ctx.state !== 'running') this.ctx.resume();
+  }
+
+  _build() {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return;
+    const ctx = this.ctx = new AC();
+    this.master = ctx.createGain();
+    this.master.gain.value = params.volume;
+    this.master.connect(ctx.createDynamicsCompressor()).connect(ctx.destination);
+
+    this.white = this._noise(3, false);
+    const brown = this._noise(5, true);
+    const loop = buffer => {
+      const s = ctx.createBufferSource();
+      s.buffer = buffer; s.loop = true; s.start(0, Math.random() * buffer.duration);
+      return s;
+    };
+    const bus = () => { const g = ctx.createGain(); g.gain.value = 0; g.connect(this.master); return g; };
+
+    // rain hiss: white noise band-limited to 1.1 - 8.5 kHz
+    this.rain = bus();
+    loop(this.white).connect(this._filter('highpass', 1100)).connect(this._filter('lowpass', 8500)).connect(this.rain);
+    // heavier patter on the water: a lower, narrower band
+    this.patter = bus();
+    loop(this.white).connect(this._filter('bandpass', 420, 0.8)).connect(this.patter);
+    // sea and wind rumble: low-passed brown noise
+    this.rumble = bus();
+    loop(brown).connect(this._filter('lowpass', 260)).connect(this.rumble);
+    // wind howl: resonant band-pass swept by a slow LFO
+    this.howl = bus();
+    const bp = this._filter('bandpass', 520, 7);
+    const lfo = ctx.createOscillator(), lfoGain = ctx.createGain();
+    lfo.frequency.value = 0.11; lfoGain.gain.value = 190;
+    lfo.connect(lfoGain).connect(bp.frequency);
+    lfo.start();
+    loop(this.white).connect(bp).connect(this.howl);
+
+    this.thunderBuffers = [4.5, 6, 7.5].map(s => this._thunderBuffer(s));
+    this.setStorm(params.storm);
+  }
+
+  _filter(type, frequency, q = 0.7) {
+    const f = this.ctx.createBiquadFilter();
+    f.type = type; f.frequency.value = frequency; f.Q.value = q;
+    return f;
+  }
+
+  _noise(seconds, brown) {
+    const sr = this.ctx.sampleRate, n = Math.floor(sr * seconds);
+    const buffer = this.ctx.createBuffer(1, n, sr), d = buffer.getChannelData(0);
+    let last = 0;
+    for (let i = 0; i < n; i++) {
+      const w = Math.random() * 2 - 1;
+      if (brown) { last = (last + 0.02 * w) / 1.02; d[i] = last * 3.5; } else d[i] = w;   // leaky integrator
+    }
+    if (brown) { const step = (d[n - 1] - d[0]) / n; for (let i = 0; i < n; i++) d[i] -= step * i; }   // click-free loop
+    return buffer;
+  }
+
+  /** Thunder: brown noise shaped by one main clap followed by a few slower, random rumbles. */
+  _thunderBuffer(seconds) {
+    const sr = this.ctx.sampleRate, n = Math.floor(sr * seconds);
+    const buffer = this.ctx.createBuffer(1, n, sr), d = buffer.getChannelData(0);
+    const bumps = [{ t: 0, a: 1, tau: 0.5 }];
+    for (let i = 0; i < 5; i++) bumps.push({ t: 0.15 + Math.random() * seconds * 0.55, a: 0.25 + Math.random() * 0.5, tau: 0.35 + Math.random() * 0.8 });
+    let last = 0, peak = 1e-6;
+    for (let i = 0; i < n; i++) {
+      const t = i / sr;
+      last = (last + 0.03 * (Math.random() * 2 - 1)) / 1.03;
+      let env = 0;
+      for (const b of bumps) if (t >= b.t) env += b.a * (1 - Math.exp(-(t - b.t) * 60)) * Math.exp(-(t - b.t) / b.tau);
+      d[i] = last * env * (1 - smoothstep(seconds * 0.7, seconds, t));
+      peak = Math.max(peak, Math.abs(d[i]));
+    }
+    for (let i = 0; i < n; i++) d[i] *= 0.9 / peak;
+    return buffer;
+  }
+
+  /** Schedule a thunderclap `delay` seconds from now; `strength` 0..1 = how close the strike was. */
+  thunder(delay, strength) {
+    if (!this.running) return;
+    const ctx = this.ctx, t0 = ctx.currentTime + delay;
+    const src = ctx.createBufferSource();
+    src.buffer = this.thunderBuffers[Math.floor(Math.random() * this.thunderBuffers.length)];
+    src.playbackRate.value = 0.7 + Math.random() * 0.5;
+    const lp = this._filter('lowpass', 300);
+    lp.frequency.setValueAtTime(300 + 2600 * strength * strength, t0);     // near strikes are brighter...
+    lp.frequency.exponentialRampToValueAtTime(90, t0 + 3.5);               // ...then roll off into a rumble
+    const g = ctx.createGain();
+    g.gain.value = 0.6 + 2.2 * strength;
+    src.connect(lp).connect(g).connect(this.master);
+    src.start(t0);
+    if (strength > 0.6) {                                                  // sharp crack for close strikes
+      const crack = ctx.createBufferSource(), cg = ctx.createGain();
+      crack.buffer = this.white;
+      cg.gain.setValueAtTime(0.0001, t0);
+      cg.gain.exponentialRampToValueAtTime(0.9 * strength, t0 + 0.01);
+      cg.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.35);
+      crack.connect(this._filter('highpass', 1800)).connect(cg).connect(this.master);
+      crack.start(t0, Math.random() * 2);
+      crack.stop(t0 + 0.4);
+    }
+  }
+
+  setStorm(s) {
+    if (!this.ctx) return;
+    const t = this.ctx.currentTime;
+    this.rain.gain.setTargetAtTime(0.02 + 0.30 * s, t, 0.4);
+    this.patter.gain.setTargetAtTime(0.22 * s, t, 0.4);
+    this.rumble.gain.setTargetAtTime(0.25 + 0.9 * s, t, 0.4);
+    this.howl.gain.setTargetAtTime(0.02 + 0.16 * s * s, t, 0.4);
+  }
+  setVolume(v) { if (this.ctx) this.master.gain.setTargetAtTime(v, this.ctx.currentTime, 0.05); }
+}
+
+/* =============================================================================
+   12. RENDERER, SCENE & POST-PROCESSING
+   ============================================================================= */
+const renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: 'high-performance' });
+const startRatio = Math.min(window.devicePixelRatio || 1, 1.5);
+renderer.setPixelRatio(startRatio);
+renderer.setSize(window.innerWidth, window.innerHeight);
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(50, window.innerWidth / window.innerHeight, 0.5, 4000);
+camera.position.set(-105, 28, 150);
+
+const noise = new SimplexNoise(rand);
+const waves = new WaveField();
+const audio = new StormAudio();
+const env = new Environment(scene);
+const sky = new Sky(scene, env);
+const island = new Island(scene, noise);
+const ocean = new Ocean(scene, island);
+const lighthouse = new Lighthouse(scene, ISLAND.plateau - 0.3);
+const weather = new Storm(scene, audio);
+const boat = new Boat(scene);
+
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.target.set(0, 24, 0);
+controls.enableDamping = true;
+controls.dampingFactor = 0.06;
+controls.enablePan = false;
+controls.rotateSpeed = 0.6;
+controls.minDistance = 45;
+controls.maxDistance = 380;
+controls.minPolarAngle = 0.15;
+controls.maxPolarAngle = 1.66;       // a little below the target's height; keepCameraDry() does the rest
+
+/** Hard guarantee that the camera never dips under a wave or into the rock. */
+function keepCameraDry() {
+  const p = camera.position;
+  const floor = Math.max(waves.heightAt(p.x, p.z) + 2.5, island.height(p.x, p.z) + 3);
+  if (p.y < floor) { p.y = floor; camera.lookAt(controls.target); }
+}
+
+// Final pass: ACES tone mapping + sRGB encode, then vignette and film grain in display space.
+const FinalShader = {
+  uniforms: {
+    tDiffuse: { value: null }, uTime: { value: 0 }, uExposure: { value: 1 },
+    uVignette: { value: 0.55 }, uGrain: { value: 0.05 },
+  },
+  vertexShader: /* glsl */`
+    varying vec2 vUv;
+    void main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`,
+  fragmentShader: /* glsl */`
+    uniform sampler2D tDiffuse;
+    uniform float uTime;
+    uniform float uExposure;
+    uniform float uVignette;
+    uniform float uGrain;
+    varying vec2 vUv;
+    vec3 rrtOdtFit(vec3 v) {
+      vec3 a = v * (v + 0.0245786) - 0.000090537;
+      vec3 b = v * (0.983729 * v + 0.4329510) + 0.238081;
+      return a / b;
+    }
+    vec3 acesFilm(vec3 c) {
+      const mat3 inM = mat3(0.59719, 0.07600, 0.02840, 0.35458, 0.90834, 0.13383, 0.04823, 0.01566, 0.83777);
+      const mat3 outM = mat3(1.60475, -0.10208, -0.00327, -0.53108, 1.10813, -0.07276, -0.07367, -0.00605, 1.07602);
+      return clamp(outM * rrtOdtFit(inM * (c * uExposure / 0.6)), 0.0, 1.0);
+    }
+    float grainHash(vec2 p) {
+      vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+      p3 += dot(p3, p3.yzx + 33.33);
+      return fract((p3.x + p3.y) * p3.z);
+    }
+    void main() {
+      vec3 c = acesFilm(texture2D(tDiffuse, vUv).rgb);
+      c = mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, c));     // linear -> sRGB
+      float r = length(vUv - 0.5) * 1.4142;                                              // 0 centre, 1 corner
+      c *= 1.0 - uVignette * smoothstep(0.35, 1.05, r);
+      float g = grainHash(gl_FragCoord.xy + fract(uTime * 7.31) * 913.0) - 0.5;
+      c += g * uGrain * (1.0 - 0.6 * dot(c, vec3(0.299, 0.587, 0.114)));                  // stronger in the shadows
+      gl_FragColor = vec4(c, 1.0);
+    }`,
+};
+
+const composer = new EffectComposer(renderer);        // half-float targets: the scene is rendered in linear HDR
+composer.addPass(new RenderPass(scene, camera));
+// threshold ~1: only HDR sources (lamp, beam core, lightning, glitter) feed the bloom
+const bloomPass = new UnrealBloomPass(new THREE.Vector2(window.innerWidth, window.innerHeight), 0.9, 0.6, 0.95);
+composer.addPass(bloomPass);
+const finalPass = new ShaderPass(FinalShader);
+composer.addPass(finalPass);
+
+/** Called after every size change: publish the buffer size and shrink the bloom chain. */
+function syncBufferSize() {
+  const size = renderer.getDrawingBufferSize(U.uResolution.value);
+  bloomPass.setSize(size.x * 0.5, size.y * 0.5);   // blur pyramid starts at 1/4 resolution: same soft glow, ~4x cheaper
+}
+function setPixelRatio(ratio) {
+  renderer.setPixelRatio(ratio);
+  composer.setPixelRatio(ratio);
+  syncBufferSize();
+}
+function onResize() {
+  const w = window.innerWidth, h = window.innerHeight;
+  camera.aspect = w / h;
+  camera.updateProjectionMatrix();
+  renderer.setSize(w, h);
+  composer.setSize(w, h);
+  syncBufferSize();
+}
+window.addEventListener('resize', onResize);
+onResize();
+
+/* =============================================================================
+   13. UI — control panel, water picking, audio unlock, FPS + adaptive resolution
+   ============================================================================= */
+const gui = new GUI({ title: 'Storm controls' });
+gui.add(params, 'storm', 0, 1, 0.01).name('Storm intensity').onChange(v => audio.setStorm(v));
+gui.add(params, 'lighthouseSpeed', 0, 2, 0.01).name('Lighthouse speed');
+gui.add(params, 'timeOfDay', 0, 1, 0.01).name('Time: night → dawn');
+gui.add(params, 'volume', 0, 1, 0.01).name('Sound volume').onChange(v => audio.setVolume(v));
+gui.add(params, 'strike').name('Strike lightning now');
+
+// --- click on the water -> ripple ---------------------------------------------
+const raycaster = new THREE.Raycaster();
+const ndc = new THREE.Vector2();
+
+/** World point where a screen position meets the displaced sea surface, or null. */
+function pickWater(clientX, clientY) {
+  ndc.set(clientX / window.innerWidth * 2 - 1, -(clientY / window.innerHeight) * 2 + 1);
+  raycaster.setFromCamera(ndc, camera);
+  const ray = raycaster.ray;
+  if (ray.direction.y > -1e-3) return null;                  // pointing at the sky
+  // start on the plane y = 0, then re-intersect with y = (wave height found there) a few times
+  const p = V3();
+  let h = 0, t = 0;
+  for (let i = 0; i < 5; i++) {
+    t = (h - ray.origin.y) / ray.direction.y;
+    ray.at(t, p);
+    h = waves.heightAt(p.x, p.z);
+  }
+  // ignore the click if land, the lighthouse or the boat is in front of the water
+  const hits = raycaster.intersectObjects([island.mesh, lighthouse.group, boat.group], true);
+  return hits.length && hits[0].distance < t ? null : p;
+}
+
+const canvas = renderer.domElement;
+let press = null;
+canvas.addEventListener('pointerdown', e => { press = { x: e.clientX, y: e.clientY, t: performance.now() }; });
+canvas.addEventListener('pointerup', e => {
+  if (!press) return;
+  const moved = Math.hypot(e.clientX - press.x, e.clientY - press.y), held = performance.now() - press.t;
+  press = null;
+  if (moved > 6 || held > 500) return;                       // that was an orbit drag, not a click
+  const p = pickWater(e.clientX, e.clientY);
+  if (p) waves.addRipple(p.x, p.z, 0.8);
+});
+
+// --- audio starts on the first user gesture -----------------------------------
+const hint = document.getElementById('hint');
+const GESTURES = ['pointerdown', 'pointerup', 'keydown'];
+function unlockAudio() {
+  audio.start();
+  hint.style.opacity = '0';
+  if (audio.running) GESTURES.forEach(type => window.removeEventListener(type, unlockAudio));
+}
+GESTURES.forEach(type => window.addEventListener(type, unlockAudio));
+
+// --- FPS counter + dynamic pixel ratio -----------------------------------------
+class Perf {
+  constructor(element, ratio, apply) {
+    this.el = element; this.apply = apply;
+    this.ratio = ratio;
+    this.maxRatio = Math.min(window.devicePixelRatio || 1, 2);
+    this.minRatio = 0.5;
+    this.frames = 0; this.elapsed = 0; this.samples = 0;
+    this.low = 0; this.high = 0; this.raiseAfter = 16;       // in half-second samples
+  }
+  tick(dt) {
+    if (dt > 0.5) return;                                    // tab was hidden
+    this.frames++; this.elapsed += dt;
+    if (this.elapsed < 0.5) return;
+    const fps = this.frames / this.elapsed;
+    this.frames = 0; this.elapsed = 0;
+    if (++this.samples > 4) {                                // ignore start-up shader compilation
+      if (fps < 45) {
+        this.high = 0;
+        if (++this.low >= 2 && this.ratio > this.minRatio) { // a full second under 45 FPS: render fewer pixels
+          this.set(Math.max(this.minRatio, this.ratio * 0.85));
+          this.low = 0;
+          this.raiseAfter = Math.min(this.raiseAfter * 2, 80);    // back off so we do not oscillate
+        }
+      } else if (fps > 57) {
+        this.low = 0;
+        if (++this.high >= this.raiseAfter && this.ratio < this.maxRatio) {   // long stable stretch: sharpen again
+          this.set(Math.min(this.maxRatio, this.ratio * 1.1));
+          this.high = 0;
+        }
+      } else { this.low = 0; this.high = 0; }
+    }
+    this.el.textContent = `${fps.toFixed(0)} FPS · ${this.ratio.toFixed(2)}x resolution`;
+  }
+  set(ratio) { this.ratio = ratio; this.apply(ratio); }
+}
+const perf = new Perf(document.getElementById('fps'), startRatio, setPixelRatio);
+
+/* =============================================================================
+   14. MAIN LOOP
+   ============================================================================= */
+let lastTime = performance.now();
+let time = 0;
+let stormLevel = params.storm;       // eased copy of the slider so the sea builds up gradually
+
+function frame(now) {
+  const rawDt = (now - lastTime) / 1000;
+  lastTime = now;
+  const dt = clamp(rawDt, 0, 0.1);
+  time += dt;
+  stormLevel = lerp(stormLevel, params.storm, 1 - Math.exp(-dt * 1.5));
+
+  // one clock and one wave scale for the GPU ocean and the CPU wave field
+  U.uTime.value = waves.time = time;
+  U.uWaveScale.value = waves.scale = 0.15 + 0.7 * stormLevel;
+
+  controls.update();
+  keepCameraDry();
+
+  weather.update(dt, stormLevel, camera);
+  env.update(stormLevel, params.timeOfDay, weather.lightning);
+  lighthouse.update(dt, params.lighthouseSpeed, env.beamLevel, camera);
+  boat.update(dt, time, waves);
+  sky.update(dt, camera, stormLevel);
+
+  finalPass.uniforms.uTime.value = time;
+  finalPass.uniforms.uExposure.value = env.exposure;
+  composer.render();
+  perf.tick(rawDt);
+}
+renderer.setAnimationLoop(frame);
+</script>
+</body>
+</html>

@@ -29,8 +29,8 @@ O en local: abre cada `index.html` en el navegador (necesita internet solo para 
 
 ## Coste de generar cada versión
 
-| | Versión 1 · Fable Next | Versión 2 · Fable 5.2 |
+| | Fable Next | Fable 5.2 |
 |---|---|---|
 | Tiempo | 22 min 47 s | 35–36 min |
-| Tokens | 3.164.609 | 10.060.160 |
-| Precio (API) | 7,88 USD | 12,56 USD |
+| Tokens de salida | 119.647 | 201.592 |
+| Precio de los tokens de salida (API, 40 USD/M) | 4,79 USD | 8,06 USD |

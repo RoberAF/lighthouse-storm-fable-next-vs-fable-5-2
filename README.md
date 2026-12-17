@@ -12,7 +12,11 @@ Un mismo prompt, dos modelos, una escena 3D interactiva de Three.js en un único
 
 ## Cómo probarlas
 
-Abre cada `index.html` en el navegador (necesita internet solo para cargar Three.js desde un CDN). El audio empieza tras el primer clic. Los archivos se subieron sin modificar.
+Online (GitHub Pages):
+- Fable Next: https://roberaf.github.io/lighthouse-storm-fable-next-vs-fable-5-2/fable-next/
+- Fable 5.2: https://roberaf.github.io/lighthouse-storm-fable-next-vs-fable-5-2/fable-5.2/
+
+O en local: abre cada `index.html` en el navegador (necesita internet solo para cargar Three.js desde un CDN). El audio empieza tras el primer clic. Los archivos se subieron sin modificar.
 
 ## Cómo está hecho el vídeo
 
